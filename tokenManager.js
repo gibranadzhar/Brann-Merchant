@@ -71,6 +71,23 @@ class TokenManager {
     return false;
   }
 
+  saveLocalOnly() {
+    if (!this.tokens) return;
+    const jsonStr = JSON.stringify(this.tokens, null, 2);
+
+    for (const filePath of this.candidatePaths) {
+      try {
+        const dir = path.dirname(filePath);
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        fs.writeFileSync(filePath, jsonStr, 'utf8');
+      } catch (e) {
+        // Silently skip read-only paths (e.g. /var/task on Vercel)
+      }
+    }
+  }
+
   async syncFromCloud() {
     if (!firebaseManager || !firebaseManager.isReady()) return false;
     try {
@@ -83,37 +100,27 @@ class TokenManager {
           lastRefresh: cloud.lastRefresh || new Date().toISOString(),
           historyRefreshTokens: Array.isArray(cloud.historyRefreshTokens) ? cloud.historyRefreshTokens : []
         };
-        this.save();
-        console.log('☁️ [TokenManager] Sesi token GoPay dipulihkan dari Cloud Firestore!');
+        this.saveLocalOnly();
+        console.log('☁️ [TokenManager] Sesi token GoPay dipulihkan dari Firebase!');
         return true;
       }
     } catch (e) {
-      console.warn('⚠️ [TokenManager] Gagal sinkronisasi token dari Firestore:', e.message);
+      console.warn('⚠️ [TokenManager] Gagal sinkronisasi token dari Firebase:', e.message);
     }
     return false;
   }
 
-  save() {
+  async save() {
     if (!this.tokens || !this.tokens.accessToken) return;
-    const jsonStr = JSON.stringify(this.tokens, null, 2);
+    this.saveLocalOnly();
 
-    for (const filePath of this.candidatePaths) {
-      try {
-        const dir = path.dirname(filePath);
-        if (!fs.existsSync(dir)) {
-          fs.mkdirSync(dir, { recursive: true });
-        }
-        fs.writeFileSync(filePath, jsonStr, 'utf8');
-      } catch (e) {
-        // Silently skip read-only paths
-      }
-    }
-
-    // Sync to Cloud Firestore if connected
+    // Sync to Firebase if connected (awaited for serverless reliability)
     if (firebaseManager && firebaseManager.isReady()) {
-      firebaseManager.saveTokens(this.tokens).catch(e => {
-        console.warn('⚠️ [TokenManager] Firebase Firestore token save error:', e.message);
-      });
+      try {
+        await firebaseManager.saveTokens(this.tokens);
+      } catch (e) {
+        console.warn('⚠️ [TokenManager] Firebase token save error:', e.message);
+      }
     }
   }
 
@@ -141,12 +148,12 @@ class TokenManager {
   }
 
   // Simpan tokens
-  setTokens(accessToken, refreshToken) {
+  async setTokens(accessToken, refreshToken) {
     this.tokens.accessToken = accessToken;
     this.tokens.refreshToken = refreshToken;
     this.tokens.lastRefresh = new Date().toISOString();
-    this.save();
-    console.log(`✅ [TokenManager] Tokens stored & saved to disk at ${this.tokens.lastRefresh}`);
+    await this.save();
+    console.log(`✅ [TokenManager] Tokens stored & saved at ${this.tokens.lastRefresh}`);
     return true;
   }
 
@@ -164,11 +171,11 @@ class TokenManager {
   }
 
   // Update access & refresh token setelah refresh
-  updateAccessToken(newAccessToken, newRefreshToken = null) {
-    return this.updateTokens(newAccessToken, newRefreshToken);
+  async updateAccessToken(newAccessToken, newRefreshToken = null) {
+    return await this.updateTokens(newAccessToken, newRefreshToken);
   }
 
-  updateTokens(newAccessToken, newRefreshToken = null) {
+  async updateTokens(newAccessToken, newRefreshToken = null) {
     if (!Array.isArray(this.tokens.historyRefreshTokens)) {
       this.tokens.historyRefreshTokens = [];
     }
@@ -184,50 +191,51 @@ class TokenManager {
       this.tokens.refreshToken = newRefreshToken;
     }
     this.tokens.lastRefresh = new Date().toISOString();
-    this.save();
+    await this.save();
     console.log(`✅ [TokenManager] Tokens updated, rotated & saved at ${this.tokens.lastRefresh}`);
+  }
+
+  async refreshOnce(sdk) {
+    if (!this.hasTokens() || !sdk) {
+      return false;
+    }
+
+    const candidates = [
+      this.tokens.refreshToken,
+      ...(this.tokens.historyRefreshTokens || [])
+    ].filter(Boolean);
+
+    for (const tokenCandidate of candidates) {
+      try {
+        console.log('🔄 [TokenManager] Auto-refreshing owner token...');
+        const result = await sdk.refreshToken(tokenCandidate);
+        const resData = result.data || result;
+
+        if (resData?.access_token) {
+          await this.updateTokens(resData.access_token, resData.refresh_token);
+          console.log('✅ [TokenManager] Owner token refresh & rotation sukses!');
+          return true;
+        }
+      } catch (e) {
+        console.warn('⚠️ [TokenManager] Refresh candidate failed:', e.message);
+      }
+    }
+
+    console.error('❌ [TokenManager] All refresh candidates failed for owner tokens');
+    return false;
   }
 
   // Setup auto-refresh interval
   setupAutoRefresh(sdk, refreshInterval = 8 * 60 * 1000) {
+    if (process.env.VERCEL || process.env.VERCEL_ENV) {
+      console.log('⚡ [TokenManager] Vercel serverless mode: skipping background setInterval auto-refresh.');
+      return;
+    }
     if (this.refreshInterval) {
       clearInterval(this.refreshInterval);
     }
 
-    this.refreshInterval = setInterval(async () => {
-      if (!this.hasTokens()) {
-        console.log('❌ [TokenManager] Tokens belum tersimpan, skip refresh');
-        return;
-      }
-
-      // Candidate tokens: current, then previous history
-      const candidates = [
-        this.tokens.refreshToken,
-        ...(this.tokens.historyRefreshTokens || [])
-      ].filter(Boolean);
-
-      let refreshed = false;
-      for (const tokenCandidate of candidates) {
-        try {
-          console.log('🔄 [TokenManager] Auto-refreshing owner token...');
-          const result = await sdk.refreshToken(tokenCandidate);
-          const resData = result.data || result;
-          
-          if (resData?.access_token) {
-            this.updateTokens(resData.access_token, resData.refresh_token);
-            console.log('✅ [TokenManager] Owner token refresh & rotation sukses!');
-            refreshed = true;
-            break;
-          }
-        } catch (e) {
-          console.warn('⚠️ [TokenManager] Refresh candidate failed:', e.message);
-        }
-      }
-
-      if (!refreshed) {
-        console.error('❌ [TokenManager] All refresh candidates failed for owner tokens');
-      }
-    }, refreshInterval);
+    this.refreshInterval = setInterval(() => this.refreshOnce(sdk), refreshInterval);
 
     console.log(`⏱️ [TokenManager] Auto-refresh setup: setiap ${refreshInterval / 60000} menit`);
   }
@@ -242,7 +250,7 @@ class TokenManager {
   }
 
   // Reset all
-  reset() {
+  async reset() {
     this.tokens = {
       accessToken: null,
       refreshToken: null,
@@ -250,7 +258,7 @@ class TokenManager {
       lastRefresh: null,
       historyRefreshTokens: []
     };
-    this.save();
+    this.saveLocalOnly();
     this.stopAutoRefresh();
     console.log('🔄 [TokenManager] Tokens reset');
   }

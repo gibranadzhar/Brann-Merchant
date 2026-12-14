@@ -1233,8 +1233,10 @@ console.log(data.data); // Array data mutasi QRIS valid</pre>
     <script>    
         lucide.createIcons();    
     
-        const OFFICIAL_DOMAIN = 'https://merchant.branndigitalhub.biz.id';
         const BASE_URL = window.location.origin;
+        const OFFICIAL_DOMAIN = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+            ? 'https://merchant.branndigitalhub.biz.id'
+            : BASE_URL;
 
         // Gate Login Function (Wajib Login API Key)
         async function handleGateLogin(e) {
@@ -1342,6 +1344,14 @@ console.log(data.data); // Array data mutasi QRIS valid</pre>
             const curlEl = document.getElementById('code-curl');
             if (curlEl) {
                 curlEl.innerHTML = `curl -s "${OFFICIAL_DOMAIN}/api/history/auto/<span class="guideKeyParam text-cyan-300 font-bold">${activeKey}</span>"`;
+            }
+            const modalJsEl = document.getElementById('code-modal-js');
+            if (modalJsEl) {
+                modalJsEl.innerHTML = `const res = await fetch('${OFFICIAL_DOMAIN}/api/history/auto/<span class="guideKeyParam">${activeKey}</span>');\nconst data = await res.json();\nconsole.log(data.data); // Array data mutasi QRIS valid`;
+            }
+            const modalCurlEl = document.getElementById('code-modal-curl');
+            if (modalCurlEl) {
+                modalCurlEl.innerHTML = `curl -s "${OFFICIAL_DOMAIN}/api/history/auto/<span class="guideKeyParam">${activeKey}</span>"`;
             }
             const autoHistKeyInput = document.getElementById('param-api-history-auto-apikey');
             if (autoHistKeyInput) {

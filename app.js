@@ -1,8 +1,9 @@
 const express = require('express');
 const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const axios = require('axios');
 const GoMerchant = require('./GoMerchant');
-const { ImageUploadService } = require("node-upload-images");
-const fetch = (...args) => import("node-fetch").then(({ default: fetch }) => fetch(...args));
 const FormData = require("form-data");
 const session = require('express-session');
 const tokenManager = require('./tokenManager');
@@ -11,24 +12,83 @@ const apiKeyManager = require('./apiKeyManager');
 
 const app = express();
 const sdk = new GoMerchant();
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV || process.env.NOW_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
+const SESSION_SECRET = process.env.SESSION_SECRET || process.env.ADMIN_PASSWORD || 'gomerch-brann-session-secret-2026';
+const OWNER_COOKIE_NAME = 'gomerch_owner_auth';
 
+app.set('trust proxy', 1);
 app.set('json spaces', 2);
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 // Session middleware untuk track password verification
 app.use(session({
-  secret: process.env.SESSION_SECRET || 'CHANGE_ME_SESSION_SECRET',
+  secret: SESSION_SECRET,
   resave: false,
-  saveUninitialized: true,
-  cookie: { maxAge: 24 * 60 * 60 * 1000 } // 24 hours
+  saveUninitialized: false,
+  cookie: {
+    maxAge: 24 * 60 * 60 * 1000, // 24 hours
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: 'auto'
+  }
 }));
+
+// Helper cookie stateless agar login Owner Portal tetap valid di multi-instance Vercel serverless
+function createOwnerAuthCookieValue(ttlMs = 24 * 60 * 60 * 1000) {
+  const payload = Buffer.from(JSON.stringify({ v: 1, exp: Date.now() + ttlMs })).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyOwnerAuthCookie(req) {
+  const rawCookieHeader = req.headers.cookie;
+  if (!rawCookieHeader) return false;
+  const cookies = rawCookieHeader.split(';');
+  for (const part of cookies) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const name = part.slice(0, idx).trim();
+    if (name !== OWNER_COOKIE_NAME) continue;
+    const val = decodeURIComponent(part.slice(idx + 1).trim());
+    const dotIdx = val.indexOf('.');
+    if (dotIdx === -1) continue;
+    const payload = val.slice(0, dotIdx);
+    const sig = val.slice(dotIdx + 1);
+    const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+    if (sig.length !== expectedSig.length) continue;
+    if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expectedSig))) continue;
+    try {
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+      if (data && data.v === 1 && data.exp > Date.now()) {
+        return true;
+      }
+    } catch (e) {
+      return false;
+    }
+  }
+  return false;
+}
+
+function getClientIp(req) {
+  return req.headers['cf-connecting-ip'] || req.headers['x-real-ip'] || req.headers['x-forwarded-for']?.split(',')[0].trim() || req.ip;
+}
+
+app.use((req, res, next) => {
+  if (!req.session.passwordVerified && verifyOwnerAuthCookie(req)) {
+    req.session.passwordVerified = true;
+  }
+  next();
+});
 
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
 
-// Setup default password jika belum ada
-(async () => {
+// Initialization state (di-await sebelum request pertama diproses, wajib untuk cold start Vercel)
+let initPromise = null;
+let lastCloudSyncAt = 0;
+
+async function initializeAppState() {
   if (!tokenManager.password) {
     // 🔐 UBAH PASSWORD DI SINI (atau set env ADMIN_PASSWORD — env lebih diutamakan)
     const PASSWORD = process.env.ADMIN_PASSWORD || 'Akunff+62';
@@ -36,29 +96,74 @@ app.set('views', path.join(__dirname, 'views'));
     console.log('✅ Admin password initialized (default|env).');
   }
 
-  // 0. Sinkronisasi data dari Cloud Firestore jika terhubung
+  // 0. Sinkronisasi data dari Firebase jika terhubung
   if (firebaseManager.isReady()) {
-    await tokenManager.syncFromCloud();
-    await apiKeyManager.syncFromFirebase();
+    await Promise.all([
+      tokenManager.syncFromCloud(),
+      apiKeyManager.syncFromFirebase(false)
+    ]);
+    lastCloudSyncAt = Date.now();
   }
 
-  // 1. Cek & aktifkan token Owner bila tersimpan di disk
+  // 1. Cek & aktifkan token Owner bila tersimpan di disk/cloud
   if (tokenManager.hasTokens()) {
-    tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
-    console.log('🛡️ [TokenManager] Sesi token Owner otomatis dipulihkan dari penyimpanan disk!');
+    if (!isVercel) {
+      tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
+    }
+    console.log('🛡️ [TokenManager] Sesi token Owner otomatis dipulihkan!');
   } else {
     // 2. Fallback: jika apiKeyManager memiliki token, sinkronkan ke tokenManager
     const keyWithTokens = apiKeyManager.getAll().find(k => k.tokens?.accessToken && k.tokens?.refreshToken);
     if (keyWithTokens) {
-      tokenManager.setTokens(keyWithTokens.tokens.accessToken, keyWithTokens.tokens.refreshToken);
-      tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
+      await tokenManager.setTokens(keyWithTokens.tokens.accessToken, keyWithTokens.tokens.refreshToken);
+      if (!isVercel) {
+        tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
+      }
       console.log(`🛡️ [TokenManager] Sesi dipulihkan dari API Key '${keyWithTokens.key}'!`);
     }
   }
 
-  // 3. ⚡ Mulai 20x Armor background auto-refresh loop untuk seluruh user API Keys (setiap 2 menit)
-  apiKeyManager.startAutoRefreshLoop(sdk, 2 * 60 * 1000);
-})();
+  // 3. ⚡ Mulai 20x Armor background auto-refresh loop hanya pada long-running server (non-Vercel)
+  if (!isVercel) {
+    apiKeyManager.startAutoRefreshLoop(sdk, 2 * 60 * 1000);
+  }
+}
+
+function ensureInitialized() {
+  if (!initPromise) {
+    initPromise = initializeAppState().catch(err => {
+      console.error('❌ [Init] Failed to initialize state:', err.message);
+      initPromise = null;
+    });
+  }
+  return initPromise;
+}
+
+async function syncFromCloudIfStale(maxAgeMs = 5000) {
+  if (!firebaseManager.isReady()) return;
+  if (Date.now() - lastCloudSyncAt < maxAgeMs) return;
+  lastCloudSyncAt = Date.now();
+  await Promise.all([
+    tokenManager.syncFromCloud(),
+    apiKeyManager.syncFromFirebase(true)
+  ]);
+}
+
+// Kick off initialization eagerly on boot
+ensureInitialized();
+
+// Pastikan state cloud siap sebelum route mana pun berjalan
+app.use(async (req, res, next) => {
+  try {
+    await ensureInitialized();
+    if (isVercel && firebaseManager.isReady()) {
+      await syncFromCloudIfStale(5000);
+    }
+  } catch (err) {
+    console.warn('⚠️ [InitMiddleware]', err.message);
+  }
+  next();
+});
 
 // ================= FUNGSI UPLOAD =================
 async function toUrl(buffer, provider = "catbox") {
@@ -72,18 +177,18 @@ async function toUrl(buffer, provider = "catbox") {
     form.append("fileToUpload", buffer, "file.png");
     form.append("reqtype", "fileupload");
 
-    const res = await fetch("https://catbox.moe/user/api.php", {
-      method: "POST",
-      body: form,
-      headers: form.getHeaders()
+    const res = await axios.post("https://catbox.moe/user/api.php", form, {
+      headers: form.getHeaders(),
+      timeout: 15000
     });
 
-    const text = await res.text();
+    const text = typeof res.data === 'string' ? res.data.trim() : String(res.data || '');
     if (!text.startsWith("http")) throw new Error("Catbox upload gagal");
     return text;
   }
 
-  // === FALLBACK PROVIDER (untuk provider lain jika butuh) ===
+  // === FALLBACK PROVIDER (lazy-loaded agar serverless boot cepat) ===
+  const { ImageUploadService } = require("node-upload-images");
   const service = new ImageUploadService(provider);
   let { directLink } = await service.uploadFromBinary(buffer, "skyzo.png");
   return directLink;
@@ -120,8 +225,15 @@ app.post('/api/auth/verify-password', async (req, res) => {
             return res.status(401).json({ success: false, error: 'Password salah!' });
         }
 
-        // Mark session as password verified
+        // Mark session as password verified + set signed stateless cookie (penting untuk Vercel multi-instance)
         req.session.passwordVerified = true;
+        res.cookie(OWNER_COOKIE_NAME, createOwnerAuthCookieValue(), {
+            httpOnly: true,
+            sameSite: 'lax',
+            maxAge: 24 * 60 * 60 * 1000,
+            path: '/',
+            secure: req.secure || req.headers['x-forwarded-proto'] === 'https'
+        });
         res.json({ success: true, message: 'Password verified! Redirect ke token setup...' });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
@@ -154,15 +266,15 @@ app.post('/api/auth/tokens', async (req, res) => {
             });
         }
 
-        // Save tokens
-        tokenManager.setTokens(accessToken, refreshToken);
+        // Save tokens (awaited agar tersimpan ke Firebase sebelum serverless return)
+        await tokenManager.setTokens(accessToken, refreshToken);
 
-        // Setup auto-refresh setiap 15 menit
+        // Setup auto-refresh setiap 15 menit (skip otomatis di Vercel)
         tokenManager.setupAutoRefresh(sdk, 15 * 60 * 1000);
 
         res.json({ 
             success: true, 
-            message: 'Tokens saved! Auto-refresh aktif setiap 15 menit.',
+            message: 'Tokens saved! Auto-refresh aktif.',
             hasTokens: true
         });
     } catch (e) {
@@ -181,13 +293,17 @@ app.get('/api/auth/token-status', (req, res) => {
 
 // ================= API KEY MANAGEMENT =================
 // Public API key verification / login
-app.post('/api/auth/login-apikey', (req, res) => {
+app.post('/api/auth/login-apikey', async (req, res) => {
     try {
         const { apikey } = req.body;
         if (!apikey) {
             return res.status(400).json({ success: false, error: 'API Key wajib diisi!' });
         }
-        const keyData = apiKeyManager.getKey(apikey);
+        let keyData = apiKeyManager.getKey(apikey);
+        if (!keyData && firebaseManager.isReady()) {
+            await apiKeyManager.syncFromFirebase(true);
+            keyData = apiKeyManager.getKey(apikey);
+        }
         if (!keyData) {
             return res.status(401).json({ success: false, error: 'API Key tidak valid atau telah dihapus!' });
         }
@@ -223,7 +339,7 @@ app.post('/api/auth/user-tokens', async (req, res) => {
                 error: 'Access token GoPay tidak valid! ' + (e.response?.data?.message || e.message)
             });
         }
-        apiKeyManager.setTokens(apikey, accessToken, refreshToken);
+        await apiKeyManager.setTokens(apikey, accessToken, refreshToken);
         res.json({
             success: true,
             message: 'Token GoPay berhasil disimpan untuk API Key Anda!'
@@ -254,21 +370,24 @@ app.post('/api/auth/user-key-info', (req, res) => {
 });
 
 // List all API keys (Owner only)
-app.get('/api/auth/apikeys', (req, res) => {
+app.get('/api/auth/apikeys', async (req, res) => {
     if (!req.session.passwordVerified) {
         return res.status(403).json({ success: false, error: 'Verify password dulu untuk akses Owner Portal!' });
+    }
+    if (firebaseManager.isReady()) {
+        await apiKeyManager.syncFromFirebase(true);
     }
     res.json({ success: true, keys: apiKeyManager.getAll() });
 });
 
 // Add new API key (Owner only)
-app.post('/api/auth/apikeys/add', (req, res) => {
+app.post('/api/auth/apikeys/add', async (req, res) => {
     if (!req.session.passwordVerified) {
         return res.status(403).json({ success: false, error: 'Verify password dulu!' });
     }
     try {
         const { label, customKey } = req.body;
-        const newKey = apiKeyManager.addKey(label, customKey);
+        const newKey = await apiKeyManager.addKey(label, customKey);
         res.json({ success: true, message: 'API Key berhasil ditambahkan!', key: newKey });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
@@ -276,14 +395,14 @@ app.post('/api/auth/apikeys/add', (req, res) => {
 });
 
 // Delete API key (Owner only)
-app.post('/api/auth/apikeys/delete', (req, res) => {
+app.post('/api/auth/apikeys/delete', async (req, res) => {
     if (!req.session.passwordVerified) {
         return res.status(403).json({ success: false, error: 'Verify password dulu!' });
     }
     try {
         const { key } = req.body;
         if (!key) return res.status(400).json({ success: false, error: 'Key wajib diisi!' });
-        apiKeyManager.deleteKey(key);
+        await apiKeyManager.deleteKey(key);
         res.json({ success: true, message: 'API Key berhasil dihapus!' });
     } catch (e) {
         res.status(400).json({ success: false, error: e.message });
@@ -317,7 +436,7 @@ app.get('/auth/otp', async (req, res) => {
             });
         }
 
-        const clientIp = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0].trim() || req.ip;
+        const clientIp = getClientIp(req);
         const data = await sdk.requestOtp(cleanPhone, clientIp);
         const otpData = data?.data || {};
 
@@ -372,7 +491,7 @@ app.get('/auth/verify', async (req, res) => {
         const { otp, otp_token } = req.query;
         if (!otp || !otp_token) return res.status(400).json({ success: false, error: 'otp dan otp_token wajib diisi' });
         const cleanOtp = String(otp).trim();
-        const clientIp = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0].trim() || req.ip;
+        const clientIp = getClientIp(req);
         const data = await sdk.verifyOtp(cleanOtp, String(otp_token).trim(), clientIp);
 
         // AUTO-SAVE TOKENS!
@@ -381,13 +500,13 @@ app.get('/auth/verify', async (req, res) => {
 
         let savedTo = [];
         if (accessToken && refreshToken) {
-            // 1. Simpan LANGSUNG dan UTAMAKAN ke API Key user tersebut!
-            apiKeyManager.setTokens(reqApiKey, accessToken, refreshToken);
+            // 1. Simpan LANGSUNG dan UTAMAKAN ke API Key user tersebut (awaited untuk Vercel serverless)!
+            await apiKeyManager.setTokens(reqApiKey, accessToken, refreshToken);
             savedTo.push(`API Key (${reqApiKey})`);
 
             // 2. Simpan juga ke tokenManager owner jika belum ada token
             if (!tokenManager.hasTokens()) {
-                tokenManager.setTokens(accessToken, refreshToken);
+                await tokenManager.setTokens(accessToken, refreshToken);
                 tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
                 savedTo.push('Owner Global');
             }
@@ -448,9 +567,14 @@ app.post('/api/firebase/setup', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Format Service Account tidak valid. Harus memiliki project_id, client_email, dan private_key.' });
     }
 
-    // Tulis ke serviceAccountKey.json
-    const keyPath = path.join(__dirname, 'serviceAccountKey.json');
-    fs.writeFileSync(keyPath, JSON.stringify(parsed, null, 2), 'utf8');
+    // Tulis ke serviceAccountKey.json (fallback ke /tmp di Vercel yang read-only)
+    const keyPaths = [path.join(__dirname, 'serviceAccountKey.json'), '/tmp/serviceAccountKey.json'];
+    for (const kp of keyPaths) {
+      try {
+        fs.writeFileSync(kp, JSON.stringify(parsed, null, 2), 'utf8');
+        break;
+      } catch (writeErr) {}
+    }
 
     // Re-inisialisasi Firebase
     firebaseManager.init({ serviceAccount: parsed, databaseURL: databaseURL || null });
@@ -499,15 +623,15 @@ app.post('/api/auth/restore-tokens', async (req, res) => {
             }
         }
 
-        tokenManager.setTokens(activeAccess, activeRefresh);
+        await tokenManager.setTokens(activeAccess, activeRefresh);
         tokenManager.setupAutoRefresh(sdk, 8 * 60 * 1000);
 
         if (apikey && apiKeyManager.isValid(apikey)) {
-            apiKeyManager.setTokens(apikey, activeAccess, activeRefresh);
+            await apiKeyManager.setTokens(apikey, activeAccess, activeRefresh);
         } else {
             const keys = apiKeyManager.getAll();
             if (keys && keys.length > 0) {
-                apiKeyManager.setTokens(keys[0].key, activeAccess, activeRefresh);
+                await apiKeyManager.setTokens(keys[0].key, activeAccess, activeRefresh);
             }
         }
 
@@ -527,7 +651,7 @@ app.get('/auth/refresh/token', async (req, res) => {
     try {
         const refreshToken = req.query.refresh_token;
         if (!refreshToken) return res.status(400).json({ success: false, error: 'refresh_token wajib diisi' });
-        const clientIp = req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for']?.split(',')[0].trim() || req.ip;
+        const clientIp = getClientIp(req);
         const data = await sdk.refreshToken(refreshToken, clientIp);
         res.json({ success: true, data });
     } catch (e) {
@@ -761,11 +885,11 @@ const handleAutoHistory = async (req, res) => {
                     const newAccessToken = resData.access_token;
                     const newRefreshToken = resData.refresh_token;
                     
-                    // Update & rotate token yang tersimpan di apiKeyManager / tokenManager
+                    // Update & rotate token yang tersimpan di apiKeyManager / tokenManager (awaited untuk Vercel)
                     if (reqApiKey && apiKeyManager.isValid(reqApiKey)) {
-                        apiKeyManager.updateTokens(reqApiKey, newAccessToken, newRefreshToken);
+                        await apiKeyManager.updateTokens(reqApiKey, newAccessToken, newRefreshToken);
                     } else if (isOwnerSession) {
-                        tokenManager.updateTokens(newAccessToken, newRefreshToken);
+                        await tokenManager.updateTokens(newAccessToken, newRefreshToken);
                     }
                     console.log('✅ Token & Refresh Token auto-refreshed and rotated successfully!');
 
@@ -878,6 +1002,33 @@ app.get('/api/qris/status', async (req, res) => {
     }
 });
 
+// Cron endpoint untuk me-refresh seluruh token GoPay (cocok dipanggil Vercel Cron / cron-job.org)
+app.get('/api/cron/refresh', async (req, res) => {
+    try {
+        if (process.env.CRON_SECRET) {
+            const authHeader = req.headers['authorization'] || '';
+            const querySecret = req.query.secret || '';
+            if (authHeader !== `Bearer ${process.env.CRON_SECRET}` && querySecret !== process.env.CRON_SECRET) {
+                return res.status(401).json({ success: false, error: 'Unauthorized cron call' });
+            }
+        }
+        if (firebaseManager.isReady()) {
+            await syncFromCloudIfStale(0);
+        }
+        const ownerRefreshed = await tokenManager.refreshOnce(sdk);
+        await apiKeyManager.refreshAllTokens(sdk);
+        res.json({
+            success: true,
+            runtime: isVercel ? 'vercel-serverless' : 'node-server',
+            ownerRefreshed,
+            totalKeys: apiKeyManager.getAll().length,
+            timestamp: new Date().toISOString()
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
 // Port internal GOPAY_PORT (default 13016) — sengaja TIDAK membaca env generik
 // PORT karena Railway menyuntik PORT=8080 untuk app utama, yang bisa
 // nabrak bila kedua app berjalan di environment/deployment yang sama.
@@ -888,7 +1039,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 // Di Vercel, app di-import sebagai serverless function (jangan listen).
 // Di Railway / lokal / Termux, jalan dengan app.listen.
-if (process.env.VERCEL !== '1') {
+if (!isVercel) {
     app.listen(PORT, HOST, () => console.log(`✅ Server running on http://${HOST}:${PORT}`));
 }
 

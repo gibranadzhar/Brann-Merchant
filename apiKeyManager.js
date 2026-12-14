@@ -99,31 +99,16 @@ class ApiKeyManager {
       this.keys = [defaultKey];
     }
 
-    // Save consolidated keys to all candidate paths
-    this.save(false);
+    // Save consolidated keys locally only during sync boot; NEVER overwrite Firebase before syncFromFirebase() runs!
+    this.saveLocalOnly();
 
-    // Fetch and merge keys from GitHub
-    this.fetchFromGitHub();
-  }
-
-
-  async syncFromFirebase() {
-    if (!firebaseManager || !firebaseManager.isReady()) return false;
-    try {
-      const cloudKeys = await firebaseManager.loadApiKeys();
-      if (Array.isArray(cloudKeys) && cloudKeys.length > 0) {
-        this.mergeKeys(cloudKeys);
-        this.save(false);
-        console.log(`☁️ [ApiKeyManager] ${cloudKeys.length} API Keys disinkronkan dari Cloud Firestore!`);
-        return true;
-      }
-    } catch (e) {
-      console.warn('⚠️ [ApiKeyManager] Gagal sinkronisasi API keys dari Firestore:', e.message);
+    // Fetch and merge keys from GitHub only if not running on serverless cold start path
+    if (!process.env.VERCEL && !process.env.VERCEL_ENV) {
+      this.fetchFromGitHub();
     }
-    return false;
   }
 
-  save(shouldSyncToGitHub = true) {
+  saveLocalOnly() {
     if (!Array.isArray(this.keys)) return;
     const jsonStr = JSON.stringify(this.keys, null, 2);
 
@@ -135,19 +120,58 @@ class ApiKeyManager {
         }
         fs.writeFileSync(filePath, jsonStr, 'utf8');
       } catch (e) {
-        // Silently skip read-only paths
+        // Silently skip read-only paths (e.g. /var/task on Vercel)
+      }
+    }
+  }
+
+  async syncFromFirebase(replace = false) {
+    if (!firebaseManager || !firebaseManager.isReady()) return false;
+    try {
+      const cloudKeys = await firebaseManager.loadApiKeys();
+      if (Array.isArray(cloudKeys) && cloudKeys.length > 0) {
+        if (replace) {
+          // Runtime serverless sync: mirror cloud list (respects additions, deletions, and token rotations)
+          const oldMap = new Map(this.keys.map(k => [k.key, k]));
+          this.keys = cloudKeys.map(ck => {
+            const local = oldMap.get(ck.key);
+            if (local?.tokens?.accessToken && local.tokens.lastRefresh && (!ck.tokens?.lastRefresh || local.tokens.lastRefresh > ck.tokens.lastRefresh)) {
+              return { ...ck, tokens: local.tokens };
+            }
+            return ck;
+          });
+        } else {
+          this.mergeKeys(cloudKeys);
+        }
+        this.saveLocalOnly();
+        console.log(`☁️ [ApiKeyManager] ${cloudKeys.length} API Keys disinkronkan dari Firebase!`);
+        return true;
+      } else if (!replace && this.keys.length > 0) {
+        // Initial seed when Firebase has no API keys stored yet
+        await firebaseManager.saveApiKeys(this.keys);
+        console.log(`☁️ [ApiKeyManager] Initial seed (${this.keys.length} API Keys) disimpan ke Firebase!`);
+        return true;
+      }
+    } catch (e) {
+      console.warn('⚠️ [ApiKeyManager] Gagal sinkronisasi API keys dari Firebase:', e.message);
+    }
+    return false;
+  }
+
+  async save(shouldSyncToGitHub = true) {
+    if (!Array.isArray(this.keys)) return;
+    this.saveLocalOnly();
+
+    if (firebaseManager && firebaseManager.isReady()) {
+      try {
+        await firebaseManager.saveApiKeys(this.keys);
+      } catch (e) {
+        console.warn('⚠️ [ApiKeyManager] Firebase API keys save error:', e.message);
       }
     }
 
-    
-    if (firebaseManager && firebaseManager.isReady()) {
-      firebaseManager.saveApiKeys(this.keys).catch(e => {
-        console.warn('⚠️ [ApiKeyManager] Firebase Firestore api keys save error:', e.message);
-      });
-    }
-
     if (shouldSyncToGitHub) {
-      this.syncToGitHub();
+      await this.syncToGitHub();
     }
   }
 
@@ -239,7 +263,7 @@ class ApiKeyManager {
     return this.keys.find(k => k.key === cleanKey || k.key.toLowerCase() === cleanKey.toLowerCase()) || null;
   }
 
-  addKey(label = 'API Key', customKey = null) {
+  async addKey(label = 'API Key', customKey = null) {
     const key = customKey && customKey.trim() 
       ? customKey.trim() 
       : 'BRANN-' + crypto.randomBytes(8).toString('hex').toUpperCase();
@@ -257,17 +281,17 @@ class ApiKeyManager {
     };
 
     this.keys.push(newEntry);
-    this.save(true);
+    await this.save(true);
     return newEntry;
   }
 
-  deleteKey(key) {
+  async deleteKey(key) {
     const initialLength = this.keys.length;
     this.keys = this.keys.filter(k => k.key !== key);
     if (this.keys.length === initialLength) {
       throw new Error('API Key tidak ditemukan!');
     }
-    this.save(true);
+    await this.save(true);
     return true;
   }
 
@@ -275,7 +299,7 @@ class ApiKeyManager {
     return !!this.getKey(key);
   }
 
-  setTokens(key, accessToken, refreshToken) {
+  async setTokens(key, accessToken, refreshToken) {
     const entry = this.getKey(key);
     if (!entry) {
       throw new Error('API Key tidak ditemukan!');
@@ -285,15 +309,15 @@ class ApiKeyManager {
       refreshToken,
       lastRefresh: new Date().toISOString()
     };
-    this.save(true);
+    await this.save(true);
     return true;
   }
 
-  updateAccessToken(key, newAccessToken, newRefreshToken = null) {
-    return this.updateTokens(key, newAccessToken, newRefreshToken);
+  async updateAccessToken(key, newAccessToken, newRefreshToken = null) {
+    return await this.updateTokens(key, newAccessToken, newRefreshToken);
   }
 
-  updateTokens(key, newAccessToken, newRefreshToken = null) {
+  async updateTokens(key, newAccessToken, newRefreshToken = null) {
     const entry = this.getKey(key);
     if (entry && entry.tokens) {
       if (!Array.isArray(entry.tokens.historyRefreshTokens)) {
@@ -311,7 +335,7 @@ class ApiKeyManager {
       }
       entry.tokens.accessToken = newAccessToken;
       entry.tokens.lastRefresh = new Date().toISOString();
-      this.save(true);
+      await this.save(true);
       console.log(`🛡️ [ApiKeyManager] 20x Armor: Tokens rotated & 5-token ring buffer updated for key ${key}`);
     }
   }
@@ -322,6 +346,10 @@ class ApiKeyManager {
   }
 
   startAutoRefreshLoop(sdk, intervalMs = 2 * 60 * 1000) {
+    if (process.env.VERCEL || process.env.VERCEL_ENV) {
+      console.log('⚡ [ApiKeyManager] Vercel serverless mode: skipping background setInterval loop.');
+      return;
+    }
     if (this.refreshInterval) clearInterval(this.refreshInterval);
 
     // Initial check after 5 seconds
@@ -338,11 +366,12 @@ class ApiKeyManager {
     const lastRefreshTime = entry.tokens.lastRefresh ? new Date(entry.tokens.lastRefresh).getTime() : 0;
     const now = Date.now();
     const ageMinutes = (now - lastRefreshTime) / (60 * 1000);
+    const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
 
-    // Proactive refresh if token is older than 2 minutes
-    if (ageMinutes >= 2) {
+    // Proactive refresh if token is older than 2 minutes (or 5 mins on serverless to reduce latency)
+    if (ageMinutes >= (isServerless ? 5 : 2)) {
       console.log(`⚡ [ProactiveRefresh] Token for ${key} is ${ageMinutes.toFixed(1)} mins old. Proactively refreshing...`);
-      await this.refreshSingleTokenWithRetry(sdk, entry, 4);
+      await this.refreshSingleTokenWithRetry(sdk, entry, isServerless ? 2 : 4);
     }
     return entry.tokens.accessToken;
   }
@@ -350,6 +379,9 @@ class ApiKeyManager {
   async refreshSingleTokenWithRetry(sdk, keyEntry, maxRetries = 7) {
     if (!keyEntry || !keyEntry.tokens) return false;
     const key = keyEntry.key;
+    const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+    const effectiveRetries = isServerless ? Math.min(maxRetries, 2) : maxRetries;
+    const retryBaseDelayMs = isServerless ? 400 : 1000;
 
     // Mutex Lock Guard: If a refresh is already in progress for this key, wait for it
     if (this.refreshLocks[key]) {
@@ -376,16 +408,16 @@ class ApiKeyManager {
       ])].filter(Boolean);
 
       for (const tokenCandidate of refreshCandidates) {
-        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        for (let attempt = 1; attempt <= effectiveRetries; attempt++) {
           try {
-            console.log(`🔄 [20xAutoRefresh] Attempt ${attempt}/${maxRetries} refreshing key ${keyEntry.key} (${keyEntry.label})...`);
+            console.log(`🔄 [20xAutoRefresh] Attempt ${attempt}/${effectiveRetries} refreshing key ${keyEntry.key} (${keyEntry.label})...`);
             const res = await sdk.refreshToken(tokenCandidate);
             const resData = res?.data || res;
             const newAccess = resData?.access_token;
             const newRefresh = resData?.refresh_token;
 
             if (newAccess) {
-              this.updateTokens(keyEntry.key, newAccess, newRefresh);
+              await this.updateTokens(keyEntry.key, newAccess, newRefresh);
               console.log(`✅ [20xAutoRefresh] Success! Token rotated & persisted for key ${keyEntry.key}`);
               resolveLock(true);
               delete this.refreshLocks[key];
@@ -393,9 +425,9 @@ class ApiKeyManager {
             }
           } catch (e) {
             const errMsg = e.response?.data?.message || e.message;
-            console.warn(`⚠️ [20xAutoRefresh] Attempt ${attempt}/${maxRetries} candidate error:`, errMsg);
-            if (attempt < maxRetries) {
-              await new Promise(r => setTimeout(r, 1000 * attempt));
+            console.warn(`⚠️ [20xAutoRefresh] Attempt ${attempt}/${effectiveRetries} candidate error:`, errMsg);
+            if (attempt < effectiveRetries) {
+              await new Promise(r => setTimeout(r, retryBaseDelayMs * attempt));
             }
           }
         }
